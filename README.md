@@ -15,6 +15,8 @@ Uma biblioteca leve e eficiente para orquestração de eventos assíncronos em G
 - ✅ **Graceful Shutdown** - Processa os pendentes e reporta os que não couberam no timeout
 - ✅ **Thread-Safe** - Totalmente seguro para uso concorrente
 - ✅ **Context Support** - Timeout e cancelamento via context
+- ✅ **Eventos entre serviços** - Interface `Transport` com NATS JetStream, RabbitMQ, Redis Streams, Kafka e memória
+- ✅ **Entrega ao menos uma vez** - Ack após o handler, reentrega e dead letter por grupo
 
 ## Instalação
 
@@ -200,6 +202,118 @@ fmt.Printf("Aguardando retry: %v\n", stats["retry_pending"])
 Chaves disponíveis: `handlers_registrados`, `eventos_tipos`, `queue_size`,
 `retry_pending`, `dlq_size`, `dlq_dropped` e `workers`.
 
+## Eventos entre serviços
+
+`Transport` leva um `Envelope` (JSON) entre serviços. Cada grupo recebe uma cópia
+do evento, e o handler roda antes do ack. A entrega é "ao menos uma vez", então
+use o `ID` para ignorar duplicatas.
+
+```go
+eventbus.SubscribeRemote(ctx, transport, "video.uploaded", "transcoder",
+    func(ctx context.Context, e eventbus.Event[VideoUploaded]) error {
+        return enqueueTranscode(ctx, e.ID, e.Payload) // tarefa longa vai para uma task queue
+    })
+
+envelope, err := eventbus.NewEnvelope("uploads", eventbus.Event[VideoUploaded]{
+    Type: "video.uploaded", Payload: video,
+})
+// trate err
+err = transport.Publish(ctx, envelope)
+```
+
+O `Envelope` é publicado em JSON, e serviços em outras linguagens podem produzir e
+consumir o mesmo formato:
+
+```json
+{"id":"01a2...","type":"video.uploaded","source":"uploads","version":1,
+ "timestamp":"2026-12-30T14:00:00Z","payload":{"video_id":"v-42"}}
+```
+
+`Source` e `Version` chegam ao handler em `Event`. A prioridade não é transportada.
+O `EventBus` local não encaminha eventos sozinho: publique com `transport.Publish`.
+
+Retornar `nil` no handler confirma a entrega. Um erro (ou `panic`) causa reentrega;
+embrulhe `eventbus.ErrPermanent` para ir direto à dead letter, como já acontece com
+payload inválido:
+
+```go
+return fmt.Errorf("%w: pedido inexistente", eventbus.ErrPermanent)
+```
+
+### Transportes
+
+| Pacote | Broker | Criação |
+|---|---|---|
+| `memory` | nenhum (testes e desenvolvimento) | `memory.New(memory.Config{})` |
+| `natsbus` | NATS JetStream | `natsbus.New(ctx, natsbus.Config{URL: url})` |
+| `rabbitbus` | RabbitMQ 4 | `rabbitbus.New(ctx, rabbitbus.Config{URL: url})` |
+| `redisbus` | Redis Streams | `redisbus.New(ctx, redisbus.Config{Addr: addr})` |
+| `kafkabus` | Kafka | `kafkabus.New(ctx, kafkabus.Config{Brokers: brokers})` |
+
+Todos implementam `eventbus.Transport`, então trocar de broker muda só a criação.
+Chame `Close` ao encerrar.
+
+### Reentrega e dead letter
+
+```go
+transport, err := natsbus.New(ctx, natsbus.Config{
+    URL: url,
+    Delivery: eventbus.DeliveryPolicy{
+        MaxDeliveries:   5,                // default: 5
+        RedeliveryDelay: time.Second,      // default: 1s
+        AckTimeout:      30 * time.Second, // default: 30s
+        OnDeadLetter: func(group string, e eventbus.Envelope, err error) {
+            // alerta, métrica etc.
+        },
+    },
+})
+```
+
+No `memory` esses campos ficam direto no `memory.Config`, e a dead letter existe
+apenas no callback.
+
+| Pacote | Onde fica a dead letter |
+|---|---|
+| `natsbus` | stream `<Stream>_DLQ` |
+| `rabbitbus` | fila `<grupo>.<tópico>.dead` |
+| `redisbus` | stream `<prefix>:{<tópico>}:dead` |
+| `kafkabus` | tópico `<prefix><tópico>.dead` |
+
+### Autenticação e TLS
+
+| Pacote | Como configurar |
+|---|---|
+| `natsbus` | credenciais na URL ou `Config.Options` |
+| `rabbitbus` | credenciais na URL; `amqps://` para TLS |
+| `redisbus` | `Config.Username`, `Config.Password` e `Config.TLS` |
+| `kafkabus` | `Config.Options` (SASL, TLS) |
+
+Os testes cobrem apenas conexões sem autenticação e sem TLS.
+
+Diferenças que afetam a operação:
+
+- **Grupo novo** recebe apenas o que for publicado depois da inscrição. Inscreva os
+  consumidores antes de publicar pela primeira vez.
+- **Kafka**: a reentrega segura a partição, a contagem recomeça se o processo
+  reiniciar e o paralelismo é limitado por `Partitions`.
+- **RabbitMQ**: um evento sem nenhum grupo inscrito é descartado.
+- **Redis**: a durabilidade depende de AOF/RDB, e os streams crescem sem limite
+  se `MaxLen` não for definido.
+
+Exemplo com dois serviços: `examples/services`.
+
+### Testando contra os brokers
+
+Sem as variáveis abaixo, os testes de broker são ignorados.
+
+```bash
+EVENTBUS_NATS=nats://127.0.0.1:4222 \
+EVENTBUS_RABBITMQ=amqp://guest:guest@127.0.0.1:5672/ \
+EVENTBUS_REDIS=127.0.0.1:6379 \
+EVENTBUS_KAFKA=127.0.0.1:9092 \
+go test ./...
+```
+
 ## Arquitetura
 
 ```text
@@ -233,12 +347,13 @@ Chaves disponíveis: `handlers_registrados`, `eventos_tipos`, `queue_size`,
 ## Casos de Uso
 
 - **Comunicação entre módulos** de uma mesma aplicação
+- **Eventos de domínio entre serviços**, com um `Transport`
 - **Webhooks** - Receber e processar fora da requisição
 - **Tarefas assíncronas curtas** - E-mails, notificações etc.
 - **CQRS** - Separação de comandos e queries
 
-O `EventBus` não persiste eventos: uma queda do processo perde o que está em
-memória. Para tarefas que não podem se perder ou que demoram muito, use um outbox
+O `EventBus` local não persiste eventos: uma queda do processo perde o que está
+em memória. Para tarefas que não podem se perder ou que demoram muito, use um outbox
 (veja `examples/outbox`) ou uma task queue.
 
 ## Performance
