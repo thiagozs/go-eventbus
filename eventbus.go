@@ -25,6 +25,10 @@ type Event[T any] struct {
 	Payload   T
 	Timestamp time.Time
 	Priority  int // 0 = normal, valores maiores = maior prioridade
+
+	// Preenchidos apenas em eventos recebidos por um Transport
+	Source  string // serviço que publicou
+	Version int    // versão do schema do payload
 }
 
 // Handler é a função que processa eventos tipados

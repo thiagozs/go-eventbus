@@ -192,6 +192,63 @@ fmt.Printf("Handlers: %v\n", stats["handlers_registrados"])
 fmt.Printf("Queue: %v/%v\n", stats["queue_size"], config.QueueSize)
 ```
 
+## Eventos entre serviços
+
+`Transport` leva um `Envelope` (JSON) entre serviços. Cada grupo recebe uma cópia
+do evento, e o handler roda antes do ack. A entrega é "ao menos uma vez", então
+use o `ID` para ignorar duplicatas.
+
+```go
+eventbus.SubscribeRemote(ctx, transport, "video.uploaded", "transcoder",
+    func(ctx context.Context, e eventbus.Event[VideoUploaded]) error {
+        return enqueueTranscode(ctx, e.ID, e.Payload) // tarefa longa vai para uma task queue
+    })
+
+envelope, err := eventbus.NewEnvelope("uploads", eventbus.Event[VideoUploaded]{
+    Type: "video.uploaded", Payload: video,
+})
+// trate err
+err = transport.Publish(ctx, envelope)
+```
+
+### Transportes
+
+| Pacote | Broker | Criação |
+|---|---|---|
+| `memory` | nenhum (testes e desenvolvimento) | `memory.New(memory.Config{})` |
+| `natsbus` | NATS JetStream | `natsbus.New(ctx, natsbus.Config{URL: url})` |
+| `rabbitbus` | RabbitMQ 4 | `rabbitbus.New(ctx, rabbitbus.Config{URL: url})` |
+| `redisbus` | Redis Streams | `redisbus.New(ctx, redisbus.Config{Addr: addr})` |
+| `kafkabus` | Kafka | `kafkabus.New(ctx, kafkabus.Config{Brokers: brokers})` |
+
+Todos implementam `eventbus.Transport`, então trocar de broker muda só a criação.
+Chame `Close` ao encerrar. Reentrega e dead letter são configuradas em
+`Config.Delivery` (no `memory`, direto no `Config`).
+
+Diferenças que afetam a operação:
+
+- **Grupo novo** recebe apenas o que for publicado depois da inscrição. Inscreva os
+  consumidores antes de publicar pela primeira vez.
+- **Kafka**: a reentrega segura a partição, a contagem recomeça se o processo
+  reiniciar e o paralelismo é limitado por `Partitions`.
+- **RabbitMQ**: um evento sem nenhum grupo inscrito é descartado.
+- **Redis**: a durabilidade depende de AOF/RDB, e os streams crescem sem limite
+  se `MaxLen` não for definido.
+
+Exemplo com dois serviços: `examples/services`.
+
+### Testando contra os brokers
+
+Sem as variáveis abaixo, os testes de broker são ignorados.
+
+```bash
+EVENTBUS_NATS=nats://127.0.0.1:4222 \
+EVENTBUS_RABBITMQ=amqp://guest:guest@127.0.0.1:5672/ \
+EVENTBUS_REDIS=127.0.0.1:6379 \
+EVENTBUS_KAFKA=127.0.0.1:9092 \
+go test ./...
+```
+
 ## Arquitetura
 
 ```text
