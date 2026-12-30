@@ -7,12 +7,16 @@ Uma biblioteca leve e eficiente para orquestração de eventos assíncronos em G
 - ✅ **Type-Safe com Generics** - Zero type assertions, compile-time safety!
 - ✅ **Worker Pool** - Pool configurável de goroutines para processar eventos
 - ✅ **Event Queue** - Fila interna limitada, ordenada por prioridade (heap)
-- ✅ **Retry Logic** - Reprocessamento automático em caso de falha
+- ✅ **Retry Logic** - Reprocessamento automático com backoff, sem prender o worker
+- ✅ **Recuperação de panic** - Panic no handler vira falha, sem derrubar o processo
+- ✅ **ID de evento** - UUIDv7, preservado entre tentativas e republicações
 - ✅ **Dead Letter Queue (DLQ)** - Eventos que falharam após todas as tentativas
 - ✅ **Priority Events** - Maior prioridade é processada primeiro, FIFO entre prioridades iguais
-- ✅ **Graceful Shutdown** - Encerramento seguro aguardando processar eventos pendentes
+- ✅ **Graceful Shutdown** - Processa os pendentes e reporta os que não couberam no timeout
 - ✅ **Thread-Safe** - Totalmente seguro para uso concorrente
 - ✅ **Context Support** - Timeout e cancelamento via context
+- ✅ **Eventos entre serviços** - Interface `Transport` com NATS JetStream, RabbitMQ, Redis Streams, Kafka e memória
+- ✅ **Entrega ao menos uma vez** - Ack após o handler, reentrega e dead letter por grupo
 
 ## Instalação
 
@@ -30,7 +34,9 @@ package main
 import (
     "context"
     "fmt"
-    "eventbus"
+    "time"
+
+    "github.com/thiagozs/go-eventbus"
 )
 
 // Define suas structs tipadas
@@ -190,7 +196,11 @@ go func() {
 stats := bus.Stats()
 fmt.Printf("Handlers: %v\n", stats["handlers_registrados"])
 fmt.Printf("Queue: %v/%v\n", stats["queue_size"], config.QueueSize)
+fmt.Printf("Aguardando retry: %v\n", stats["retry_pending"])
 ```
+
+Chaves disponíveis: `handlers_registrados`, `eventos_tipos`, `queue_size`,
+`retry_pending`, `dlq_size`, `dlq_dropped` e `workers`.
 
 ## Eventos entre serviços
 
@@ -211,6 +221,25 @@ envelope, err := eventbus.NewEnvelope("uploads", eventbus.Event[VideoUploaded]{
 err = transport.Publish(ctx, envelope)
 ```
 
+O `Envelope` é publicado em JSON, e serviços em outras linguagens podem produzir e
+consumir o mesmo formato:
+
+```json
+{"id":"01a2...","type":"video.uploaded","source":"uploads","version":1,
+ "timestamp":"2026-12-30T14:00:00Z","payload":{"video_id":"v-42"}}
+```
+
+`Source` e `Version` chegam ao handler em `Event`. A prioridade não é transportada.
+O `EventBus` local não encaminha eventos sozinho: publique com `transport.Publish`.
+
+Retornar `nil` no handler confirma a entrega. Um erro (ou `panic`) causa reentrega;
+embrulhe `eventbus.ErrPermanent` para ir direto à dead letter, como já acontece com
+payload inválido:
+
+```go
+return fmt.Errorf("%w: pedido inexistente", eventbus.ErrPermanent)
+```
+
 ### Transportes
 
 | Pacote | Broker | Criação |
@@ -222,8 +251,44 @@ err = transport.Publish(ctx, envelope)
 | `kafkabus` | Kafka | `kafkabus.New(ctx, kafkabus.Config{Brokers: brokers})` |
 
 Todos implementam `eventbus.Transport`, então trocar de broker muda só a criação.
-Chame `Close` ao encerrar. Reentrega e dead letter são configuradas em
-`Config.Delivery` (no `memory`, direto no `Config`).
+Chame `Close` ao encerrar.
+
+### Reentrega e dead letter
+
+```go
+transport, err := natsbus.New(ctx, natsbus.Config{
+    URL: url,
+    Delivery: eventbus.DeliveryPolicy{
+        MaxDeliveries:   5,                // default: 5
+        RedeliveryDelay: time.Second,      // default: 1s
+        AckTimeout:      30 * time.Second, // default: 30s
+        OnDeadLetter: func(group string, e eventbus.Envelope, err error) {
+            // alerta, métrica etc.
+        },
+    },
+})
+```
+
+No `memory` esses campos ficam direto no `memory.Config`, e a dead letter existe
+apenas no callback.
+
+| Pacote | Onde fica a dead letter |
+|---|---|
+| `natsbus` | stream `<Stream>_DLQ` |
+| `rabbitbus` | fila `<grupo>.<tópico>.dead` |
+| `redisbus` | stream `<prefix>:{<tópico>}:dead` |
+| `kafkabus` | tópico `<prefix><tópico>.dead` |
+
+### Autenticação e TLS
+
+| Pacote | Como configurar |
+|---|---|
+| `natsbus` | credenciais na URL ou `Config.Options` |
+| `rabbitbus` | credenciais na URL; `amqps://` para TLS |
+| `redisbus` | `Config.Username`, `Config.Password` e `Config.TLS` |
+| `kafkabus` | `Config.Options` (SASL, TLS) |
+
+Os testes cobrem apenas conexões sem autenticação e sem TLS.
 
 Diferenças que afetam a operação:
 
@@ -255,10 +320,10 @@ go test ./...
 ┌─────────────┐
 │  Publisher  │
 └──────┬──────┘
-       │ Publish()
+       │ Publish() / PublishEvent()
        ▼
 ┌─────────────────┐
-│   Event Queue   │  (buffered channel)
+│   Event Queue   │  (heap por prioridade, limitada por QueueSize)
 └────────┬────────┘
          │
     ┌────┴────┐
@@ -275,34 +340,37 @@ go test ./...
     ┌────┴────┐
     │         │
     ▼         ▼
-  Success    Fail → Retry → DLQ
+  Success    Fail → espera o backoff → volta à Event Queue
+                    └─ esgotou as tentativas → OnFailure / DLQ
 ```
 
 ## Casos de Uso
 
-- **Microserviços** - Comunicação assíncrona entre serviços
-- **Webhooks** - Processar webhooks de forma escalável
-- **Background Jobs** - Tarefas assíncronas (emails, notificações, etc)
-- **Event Sourcing** - Arquitetura baseada em eventos
+- **Comunicação entre módulos** de uma mesma aplicação
+- **Eventos de domínio entre serviços**, com um `Transport`
+- **Webhooks** - Receber e processar fora da requisição
+- **Tarefas assíncronas curtas** - E-mails, notificações etc.
 - **CQRS** - Separação de comandos e queries
+
+O `EventBus` local não persiste eventos: uma queda do processo perde o que está
+em memória. Para tarefas que não podem se perder ou que demoram muito, use um outbox
+(veja `examples/outbox`) ou uma task queue.
 
 ## Performance
 
 - Workers processam eventos em paralelo
-- Channels nativos do Go (super eficientes!)
-- Zero alocações extras na maioria dos casos
-- Backpressure automático quando queue está cheia
+- `Publish` não bloqueia: com a fila cheia, retorna erro
 
 ## Tratamento de Erros
 
 1. **Handler falha** → Retry com backoff linear configurável, com teto e jitter (só o handler que falhou e os seguintes são reexecutados)
-   - Um `panic` no handler é capturado e tratado como falha
-   - A espera não ocupa o worker: outros eventos são processados no intervalo, portanto um retry não preserva a ordem de processamento
-   - Retries agendados contam no limite de `QueueSize`
    - Tentativa inicial (imediata)
    - Retry 1: aguarda 1s
    - Retry 2: aguarda 2s
-   - Retry N: aguarda Ns
+   - Retry N: aguarda Ns (com os defaults)
+   - Um `panic` no handler é capturado e tratado como falha
+   - A espera não ocupa o worker: outros eventos são processados no intervalo, portanto um retry não preserva a ordem de processamento
+   - Retries agendados contam no limite de `QueueSize`
 2. **Após todas tentativas** → Chama `OnFailure` (se definido) e envia para DLQ (`DLQSize` negativo desativa a DLQ; `GetDLQ()` retorna `nil`)
 3. **DLQ cheia** → Log de erro via `slog`, `OnDLQDrop` é chamado e `Stats()["dlq_dropped"]` é incrementado (evento é perdido)
 
