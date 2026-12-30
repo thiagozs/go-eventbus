@@ -7,10 +7,12 @@ Uma biblioteca leve e eficiente para orquestração de eventos assíncronos em G
 - ✅ **Type-Safe com Generics** - Zero type assertions, compile-time safety!
 - ✅ **Worker Pool** - Pool configurável de goroutines para processar eventos
 - ✅ **Event Queue** - Fila interna limitada, ordenada por prioridade (heap)
-- ✅ **Retry Logic** - Reprocessamento automático em caso de falha
+- ✅ **Retry Logic** - Reprocessamento automático com backoff, sem prender o worker
+- ✅ **Recuperação de panic** - Panic no handler vira falha, sem derrubar o processo
+- ✅ **ID de evento** - UUIDv7, preservado entre tentativas e republicações
 - ✅ **Dead Letter Queue (DLQ)** - Eventos que falharam após todas as tentativas
 - ✅ **Priority Events** - Maior prioridade é processada primeiro, FIFO entre prioridades iguais
-- ✅ **Graceful Shutdown** - Encerramento seguro aguardando processar eventos pendentes
+- ✅ **Graceful Shutdown** - Processa os pendentes e reporta os que não couberam no timeout
 - ✅ **Thread-Safe** - Totalmente seguro para uso concorrente
 - ✅ **Context Support** - Timeout e cancelamento via context
 
@@ -30,7 +32,9 @@ package main
 import (
     "context"
     "fmt"
-    "eventbus"
+    "time"
+
+    "github.com/thiagozs/go-eventbus"
 )
 
 // Define suas structs tipadas
@@ -157,6 +161,20 @@ eventbus.Subscribe(bus, "order.created", notifyWarehouseHandler)
 // Todos recebem o mesmo evento tipado!
 ```
 
+### ID e republicação
+
+Todo evento tem um `ID` (UUIDv7), o mesmo em todas as tentativas e no `DLQEvent`.
+Ao republicar (ex.: outbox), use `PublishEvent` para manter o ID e permitir que o
+consumidor ignore duplicatas. O barramento não deduplica.
+
+```go
+eventbus.PublishEvent(bus, eventbus.Event[OrderCreated]{
+    ID:      row.ID,
+    Type:    "order.created",
+    Payload: order,
+})
+```
+
 ### Monitorando Dead Letter Queue
 
 ```go
@@ -176,7 +194,11 @@ go func() {
 stats := bus.Stats()
 fmt.Printf("Handlers: %v\n", stats["handlers_registrados"])
 fmt.Printf("Queue: %v/%v\n", stats["queue_size"], config.QueueSize)
+fmt.Printf("Aguardando retry: %v\n", stats["retry_pending"])
 ```
+
+Chaves disponíveis: `handlers_registrados`, `eventos_tipos`, `queue_size`,
+`retry_pending`, `dlq_size`, `dlq_dropped` e `workers`.
 
 ## Arquitetura
 
@@ -184,10 +206,10 @@ fmt.Printf("Queue: %v/%v\n", stats["queue_size"], config.QueueSize)
 ┌─────────────┐
 │  Publisher  │
 └──────┬──────┘
-       │ Publish()
+       │ Publish() / PublishEvent()
        ▼
 ┌─────────────────┐
-│   Event Queue   │  (buffered channel)
+│   Event Queue   │  (heap por prioridade, limitada por QueueSize)
 └────────┬────────┘
          │
     ┌────┴────┐
@@ -204,23 +226,25 @@ fmt.Printf("Queue: %v/%v\n", stats["queue_size"], config.QueueSize)
     ┌────┴────┐
     │         │
     ▼         ▼
-  Success    Fail → Retry → DLQ
+  Success    Fail → espera o backoff → volta à Event Queue
+                    └─ esgotou as tentativas → OnFailure / DLQ
 ```
 
 ## Casos de Uso
 
-- **Microserviços** - Comunicação assíncrona entre serviços
-- **Webhooks** - Processar webhooks de forma escalável
-- **Background Jobs** - Tarefas assíncronas (emails, notificações, etc)
-- **Event Sourcing** - Arquitetura baseada em eventos
+- **Comunicação entre módulos** de uma mesma aplicação
+- **Webhooks** - Receber e processar fora da requisição
+- **Tarefas assíncronas curtas** - E-mails, notificações etc.
 - **CQRS** - Separação de comandos e queries
+
+O `EventBus` não persiste eventos: uma queda do processo perde o que está em
+memória. Para tarefas que não podem se perder ou que demoram muito, use um outbox
+(veja `examples/outbox`) ou uma task queue.
 
 ## Performance
 
 - Workers processam eventos em paralelo
-- Channels nativos do Go (super eficientes!)
-- Zero alocações extras na maioria dos casos
-- Backpressure automático quando queue está cheia
+- `Publish` não bloqueia: com a fila cheia, retorna erro
 
 ## Tratamento de Erros
 
@@ -228,13 +252,22 @@ fmt.Printf("Queue: %v/%v\n", stats["queue_size"], config.QueueSize)
    - Tentativa inicial (imediata)
    - Retry 1: aguarda 1s
    - Retry 2: aguarda 2s
-   - Retry N: aguarda Ns
+   - Retry N: aguarda Ns (com os defaults)
+   - Um `panic` no handler é capturado e tratado como falha
+   - A espera não ocupa o worker: outros eventos são processados no intervalo, portanto um retry não preserva a ordem de processamento
+   - Retries agendados contam no limite de `QueueSize`
 2. **Após todas tentativas** → Chama `OnFailure` (se definido) e envia para DLQ (`DLQSize` negativo desativa a DLQ; `GetDLQ()` retorna `nil`)
 3. **DLQ cheia** → Log de erro via `slog`, `OnDLQDrop` é chamado e `Stats()["dlq_dropped"]` é incrementado (evento é perdido)
 
 **Exemplo:** Com `Retries: 3`, cada evento terá **4 tentativas totais** (1 inicial + 3 retries).
 
 ## Shutdown Graceful
+
+Se o timeout estourar, os eventos na fila ou aguardando retry vão para
+`OnFailure`/DLQ com `errors.Is(ev.Err, eventbus.ErrShutdown)`. Eles são entregues
+dentro da própria chamada de `Shutdown`. A DLQ é limitada, então use `OnFailure`
+se precisar receber todos. Um handler que ignora o cancelamento do contexto pode
+ser perdido se o processo terminar antes de ele retornar.
 
 ```go
 // Para de aceitar eventos, processa os pendentes e aguarda até 10s;
