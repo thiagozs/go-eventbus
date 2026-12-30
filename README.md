@@ -157,6 +157,20 @@ eventbus.Subscribe(bus, "order.created", notifyWarehouseHandler)
 // Todos recebem o mesmo evento tipado!
 ```
 
+### ID e republicação
+
+Todo evento tem um `ID` (UUIDv7), o mesmo em todas as tentativas e no `DLQEvent`.
+Ao republicar (ex.: outbox), use `PublishEvent` para manter o ID e permitir que o
+consumidor ignore duplicatas. O barramento não deduplica.
+
+```go
+eventbus.PublishEvent(bus, eventbus.Event[OrderCreated]{
+    ID:      row.ID,
+    Type:    "order.created",
+    Payload: order,
+})
+```
+
 ### Monitorando Dead Letter Queue
 
 ```go
@@ -225,6 +239,9 @@ fmt.Printf("Queue: %v/%v\n", stats["queue_size"], config.QueueSize)
 ## Tratamento de Erros
 
 1. **Handler falha** → Retry com backoff linear configurável, com teto e jitter (só o handler que falhou e os seguintes são reexecutados)
+   - Um `panic` no handler é capturado e tratado como falha
+   - A espera não ocupa o worker: outros eventos são processados no intervalo, portanto um retry não preserva a ordem de processamento
+   - Retries agendados contam no limite de `QueueSize`
    - Tentativa inicial (imediata)
    - Retry 1: aguarda 1s
    - Retry 2: aguarda 2s
@@ -235,6 +252,12 @@ fmt.Printf("Queue: %v/%v\n", stats["queue_size"], config.QueueSize)
 **Exemplo:** Com `Retries: 3`, cada evento terá **4 tentativas totais** (1 inicial + 3 retries).
 
 ## Shutdown Graceful
+
+Se o timeout estourar, os eventos na fila ou aguardando retry vão para
+`OnFailure`/DLQ com `errors.Is(ev.Err, eventbus.ErrShutdown)`. Eles são entregues
+dentro da própria chamada de `Shutdown`. A DLQ é limitada, então use `OnFailure`
+se precisar receber todos. Um handler que ignora o cancelamento do contexto pode
+ser perdido se o processo terminar antes de ele retornar.
 
 ```go
 // Para de aceitar eventos, processa os pendentes e aguarda até 10s;

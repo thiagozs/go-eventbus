@@ -3,6 +3,7 @@ package eventbus
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -496,5 +497,94 @@ func TestDLQDisabledNotifiesFailure(t *testing.T) {
 	}
 	if bus.GetDLQ() != nil || failed.Load() != 3 || bus.Stats()["dlq_dropped"].(uint64) != 0 {
 		t.Fatalf("falhas=%d dlq=%v dropped=%v", failed.Load(), bus.GetDLQ(), bus.Stats()["dlq_dropped"])
+	}
+}
+
+func TestHandlerPanicGoesToDLQ(t *testing.T) {
+	bus := NewEventBus(Config{Workers: 1, Retries: 1, RetryBackoff: time.Millisecond})
+	defer bus.Shutdown(time.Second)
+	Subscribe(bus, "boom", func(context.Context, Event[int]) error { panic("kaboom") })
+	Publish(bus, "boom", 1)
+
+	select {
+	case ev := <-bus.GetDLQ():
+		if ev.Attempts != 2 || !strings.Contains(ev.Err.Error(), "kaboom") {
+			t.Fatalf("DLQ inesperada: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("evento não chegou na DLQ")
+	}
+}
+
+func TestBackoffDoesNotHoldWorker(t *testing.T) {
+	bus := NewEventBus(Config{Workers: 1, Retries: 1, RetryBackoff: time.Hour, MaxBackoff: time.Hour})
+	defer bus.Shutdown(10 * time.Millisecond)
+	ok := make(chan struct{})
+	Subscribe(bus, "fail", func(context.Context, Event[int]) error { return errors.New("x") })
+	Subscribe(bus, "ok", func(context.Context, Event[int]) error { close(ok); return nil })
+	Publish(bus, "fail", 1)
+	Publish(bus, "ok", 2)
+
+	select {
+	case <-ok:
+	case <-time.After(time.Second):
+		t.Fatal("worker preso no backoff")
+	}
+}
+
+func TestForcedShutdownReportsPendingEvents(t *testing.T) {
+	var mu sync.Mutex
+	failed := map[string]error{}
+	bus := NewEventBus(Config{
+		Workers: 1, Retries: 1, RetryBackoff: time.Hour, MaxBackoff: time.Hour,
+		OnFailure: func(d DLQEvent) {
+			mu.Lock()
+			defer mu.Unlock()
+			failed[d.ID] = d.Err
+		},
+	})
+	started := make(chan struct{})
+	Subscribe(bus, "retry", func(context.Context, Event[int]) error { return errors.New("x") })
+	Subscribe(bus, "slow", func(ctx context.Context, _ Event[int]) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	PublishEvent(bus, Event[int]{ID: "retrying", Type: "retry"})
+	PublishEvent(bus, Event[int]{ID: "running", Type: "slow"})
+	<-started
+	PublishEvent(bus, Event[int]{ID: "queued", Type: "slow"})
+
+	if err := bus.Shutdown(10 * time.Millisecond); err == nil {
+		t.Fatal("esperava timeout")
+	}
+	bus.wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, id := range []string{"retrying", "running", "queued"} {
+		if !errors.Is(failed[id], ErrShutdown) {
+			t.Errorf("%s: erro = %v", id, failed[id])
+		}
+	}
+}
+
+func TestShutdownDrainsPendingRetries(t *testing.T) {
+	bus := NewEventBus(Config{Workers: 2, Retries: 2, RetryBackoff: 20 * time.Millisecond})
+	var ids []string
+	Subscribe(bus, "flaky", func(_ context.Context, e Event[int]) error {
+		ids = append(ids, e.ID) // tentativas do mesmo evento são sequenciais
+		if len(ids) < 3 {
+			return errors.New("x")
+		}
+		return nil
+	})
+	Publish(bus, "flaky", 1)
+
+	if err := bus.Shutdown(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 3 || ids[0] == "" || ids[0] != ids[2] {
+		t.Fatalf("tentativas = %v", ids)
 	}
 }
